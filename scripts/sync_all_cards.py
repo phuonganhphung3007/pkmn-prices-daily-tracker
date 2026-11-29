@@ -167,7 +167,12 @@ def detail_phase(client, writer, done_ids, deadline=None):
             )
 
     flush()
-    print(f"Detail phase: {fetched} fetched, {failed} failed.")
+    avg = (
+        f", avg {t_api / fetched * 1000:.0f}ms/card api, {t_db / fetched * 1000:.0f}ms/card db incl. sync"
+        if fetched
+        else ""
+    )
+    print(f"Detail phase: {fetched} fetched, {failed} failed{avg}.")
 
 
 def run(

@@ -33,6 +33,13 @@ API_KEY = os.environ.get("PKMNPRICES_API_KEY")
 DAILY_CREDIT_LIMIT = int(os.environ.get("PKMNPRICES_DAILY_LIMIT", "500"))
 CREDIT_SAFETY_BUFFER = int(os.environ.get("PKMNPRICES_SAFETY_BUFFER", "10"))
 
+# The API also rate-limits independently of the credit budget (confirmed via
+# x-rate-limit/x-rate-remaining/x-rate-reset response headers: 60 requests
+# per 60s window, account-wide). Pausing proactively once few requests are
+# left in the window avoids ever tripping a reactive 429, which costs up to
+# 30s of backoff per retry (see ApiClient.get()).
+RATE_LIMIT_SAFETY_MARGIN = 2
+
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 DATA_DIR.mkdir(exist_ok=True)
 
@@ -70,6 +77,8 @@ class ApiClient:
         self.credits_limit = DAILY_CREDIT_LIMIT
         self._allocation: int | None = None
         self._allocation_baseline = 0
+        self.rate_remaining: int | None = None
+        self.rate_reset: float | None = None
 
     def set_allocation(self, credits: int):
         """Caps how many credits this client may spend from now on, on top
@@ -106,6 +115,19 @@ class ApiClient:
             except ValueError:
                 pass
 
+        rate_remaining = headers.get("x-rate-remaining")
+        rate_reset = headers.get("x-rate-reset")
+        if rate_remaining is not None:
+            try:
+                self.rate_remaining = int(rate_remaining)
+            except ValueError:
+                pass
+        if rate_reset is not None:
+            try:
+                self.rate_reset = float(rate_reset)
+            except ValueError:
+                pass
+
     def remaining_credits(self) -> int:
         real = max(0, self.credits_limit - self.credits_charged_today)
         allocated = self.allocation_remaining()
@@ -116,6 +138,8 @@ class ApiClient:
         GET request with:
         - a pre-flight budget check (refuses to spend past the safety buffer,
           or past this client's task allocation if one is set)
+        - proactive pacing from the rate-limit headers, so a run almost
+          never has to fall back to the reactive 429 backoff below
         - exponential backoff on 429 rate_limit_exceeded
         - a hard stop on 429 credit_limit_exceeded (no point retrying)
         """
@@ -129,6 +153,9 @@ class ApiClient:
                 f"Only {self.remaining_credits()} credits left today "
                 f"(buffer is {CREDIT_SAFETY_BUFFER}). Stopping before the next call."
             )
+
+        if self.rate_remaining is not None and self.rate_remaining <= RATE_LIMIT_SAFETY_MARGIN:
+            time.sleep(max(0.0, self.rate_reset or 0) + 0.5)
 
         url = f"{BASE_URL}{path}"
         backoff = 2

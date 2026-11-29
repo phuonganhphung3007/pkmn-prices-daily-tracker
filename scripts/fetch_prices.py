@@ -55,10 +55,18 @@ import db
 from common import ApiClient, CreditBudgetExhausted, Deadline
 
 EBAY_PAGE_LIMIT = 20
-# Safety cap so one card with an unexpectedly long eBay sales history can't
-# loop forever / blow the daily credit budget on its own; a card past this
-# cap just picks up the rest via `since` on a later run.
-EBAY_MAX_PAGES = 50
+# Safety caps so one card with an unexpectedly long eBay sales history can't
+# loop forever / blow a run's whole credit or time budget on its own; a card
+# past either cap just picks up the rest via `since` on a later run. Found
+# the hard way (Step 0 of the Nov 2026 timeout investigation): a single card
+# cost 1,225 credits and ~50 sequential requests before the per-task budget
+# check caught it — the budget check only looks at what's left *before* a
+# call, so it can't stop one abnormally expensive card from blowing straight
+# through an allocation mid-card. EBAY_CARD_CREDIT_CAP is a second,
+# independent guard that bails out of *this card's* pagination specifically,
+# regardless of how much task/daily budget remains.
+EBAY_MAX_PAGES = 10
+EBAY_CARD_CREDIT_CAP = 100
 
 # Batch writes instead of one round trip per card: rows pile up in memory
 # and get flushed together, whichever comes first.
@@ -112,14 +120,28 @@ def flatten_card(card: dict, today: str) -> list[dict]:
 def fetch_ebay_listings(client: ApiClient, card_id: int, since: str | None = None) -> list[dict]:
     """Pages GET /cards/:id/listings/ebay (1 credit per listing returned).
     `since` filters on the API's own ingested_at, so passing the newest
-    ingested_at we already have in the DB fetches only what's new."""
+    ingested_at we already have in the DB fetches only what's new.
+
+    Bails out early — independent of the task/daily credit budget — once
+    this card alone has cost EBAY_CARD_CREDIT_CAP credits, so one card with
+    an unusually long sale history can't eat an entire run's budget or time
+    by itself. Whatever wasn't fetched is picked up on a later run via
+    `since` once the rest of the catalogue has had its turn."""
     params = {"sort": "date_desc", "limit": EBAY_PAGE_LIMIT}
     if since:
         params["since"] = since
 
+    start_charged = client.credits_charged_today
     listings: list[dict] = []
     cursor = None
-    for _ in range(EBAY_MAX_PAGES):
+    for page_num in range(EBAY_MAX_PAGES):
+        if client.credits_charged_today - start_charged >= EBAY_CARD_CREDIT_CAP:
+            print(
+                f"    card {card_id}: eBay fetch capped at {EBAY_CARD_CREDIT_CAP} credits "
+                f"for this card ({len(listings)} listing(s) so far, {page_num} page(s)) — "
+                "rest picked up via `since` on a later run."
+            )
+            break
         page_params = dict(params)
         if cursor:
             page_params["cursor"] = cursor
@@ -264,6 +286,12 @@ def run(client: ApiClient, store: db.Store, deadline: Deadline | None = None) ->
             )
 
     flush()  # always flush whatever's left, however the loop ended
+
+    if fetched:
+        print(
+            f"Final: {fetched} card(s) this run, avg {t_api / fetched * 1000:.0f}ms/card api, "
+            f"{t_db / fetched * 1000:.0f}ms/card db incl. sync"
+        )
 
     return {
         "fetched": fetched,
