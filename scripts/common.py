@@ -41,6 +41,20 @@ class CreditBudgetExhausted(Exception):
     pass
 
 
+class Deadline:
+    """A wall-clock budget so a long-running loop can exit cleanly (final
+    flush + sync) before GitHub Actions would kill the job outright, which
+    would otherwise lose whatever progress hadn't been synced yet. Shared
+    across daily_sync.py's sub-tasks so one phase can't eat the whole
+    remaining time and starve the other."""
+
+    def __init__(self, minutes: float | None):
+        self.at = None if minutes is None else time.monotonic() + minutes * 60
+
+    def expired(self) -> bool:
+        return self.at is not None and time.monotonic() >= self.at
+
+
 class ApiClient:
     def __init__(self, api_key: str | None = None):
         self.api_key = api_key or API_KEY

@@ -18,36 +18,33 @@ Phase 3 (once the catalogue's fully discovered): once phase 1 has paged every
 
 Both list/detail endpoints bill 1 credit per item returned, and the full
 catalogue is far bigger than one day's credit budget, so phases 1-2 are built
-to run over many days: data/.progress-sync-all.json remembers the next list
-page and the detail queue, and cards already priced today in data/pokemon.db
-are skipped. Just re-run it (e.g. once a day) until phase 1-2 reports it's
-finished — after that, every run is phase 3 only.
+to run over many days: the next list page/done flag and the detail queue are
+both derived from pokemon.db itself (sync_state for the former,
+`undetailed_card_ids()` for the latter — see db.py) instead of a separate
+JSON file, so progress survives a fresh CI checkout without needing its own
+git commit. Cards already priced today in data/pokemon.db are skipped. Just
+re-run it (e.g. once a day) until phase 1-2 reports it's finished — after
+that, every run is phase 3 only.
 
 Usage:
   python scripts/sync_all_cards.py                  # continue where it left off
   python scripts/sync_all_cards.py --max-pages 5    # cap list pages this run
   python scripts/sync_all_cards.py --list-only      # phase 1 only, no detail/price calls
   python scripts/sync_all_cards.py --restart        # forget progress, start at page 1
+  python scripts/sync_all_cards.py --max-minutes 60 # wall-clock budget; exit cleanly when up
 """
 
 import argparse
+import time
 from datetime import date
 
 import db
 import fetch_prices
-from common import ApiClient, CreditBudgetExhausted, DATA_DIR, load_json, save_json
+from common import ApiClient, CreditBudgetExhausted, Deadline
 
-PROGRESS_PATH = DATA_DIR / ".progress-sync-all.json"
 PER_PAGE = 100
-
-
-def load_progress() -> dict:
-    p = load_json(PROGRESS_PATH, {})
-    return {
-        "next_page": p.get("next_page", 1),
-        "list_done": p.get("list_done", False),
-        "detail_queue": p.get("detail_queue", []),
-    }
+# Batch detail-phase writes instead of one round trip per card.
+BATCH_CARDS = 250
 
 
 class Writer:
@@ -69,28 +66,31 @@ class Writer:
         self.card_rows.clear()
 
 
-def list_phase(client, writer, progress, done_ids, max_pages):
-    """Returns False if the run should stop (credits gone)."""
+def list_phase(client, writer, done_ids, max_pages, next_page, list_done, deadline=None):
+    """Returns (next_page, list_done, keep_going) — keep_going is False if
+    the run should stop (credits gone, deadline hit, or --max-pages hit)."""
     pages_this_run = 0
-    while not progress["list_done"]:
+    while not list_done:
         if max_pages is not None and pages_this_run >= max_pages:
             print(f"Reached --max-pages {max_pages}.")
-            return False
-        page = progress["next_page"]
+            return next_page, list_done, False
+        if deadline and deadline.expired():
+            print("Wall-clock limit reached; stopping list phase cleanly.")
+            return next_page, list_done, False
+        page = next_page
         try:
             resp = client.get("/cards", params={"page": page, "per_page": PER_PAGE})
         except CreditBudgetExhausted as e:
             print(f"Stopping list phase at page {page} — {e}")
-            return False
+            return next_page, list_done, False
         except RuntimeError as e:
             # Transient (rate limiting that outlasted the backoff, a 5xx
             # streak, a network blip) — stop without advancing next_page, so
             # the next run retries this same page instead of losing it.
             print(f"Stopping list phase at page {page} — transient error: {e}")
-            return False
+            return next_page, list_done, False
 
         priced, queued = 0, 0
-        queue = set(progress["detail_queue"])
         for item in resp["data"]:
             card_id = int(item["id"])
             if item.get("prices"):
@@ -102,52 +102,72 @@ def list_phase(client, writer, progress, done_ids, max_pages):
                     writer.add_card_only(fetch_prices.flatten_card({**item, "prices": None}, writer.today)[0])
             else:
                 writer.add_card_only(fetch_prices.flatten_card(item, writer.today)[0])
-                if card_id not in done_ids and card_id not in queue:
-                    queue.add(card_id)
-                    progress["detail_queue"].append(card_id)
-                    queued += 1
+                queued += 1
         writer.flush()
         writer.store.sync()  # no-op without Turso; bounds data loss on a crash
 
         total_pages = resp["pagination"]["total_pages"]
-        progress["next_page"] = page + 1
-        progress["list_done"] = page >= total_pages or not resp["data"]
-        save_json(PROGRESS_PATH, progress)
+        next_page = page + 1
+        list_done = page >= total_pages or not resp["data"]
+        writer.store.set_catalog_progress(next_page, list_done)
         pages_this_run += 1
         print(
             f"  page {page}/{total_pages}: {len(resp['data'])} card(s), "
             f"{priced} priced from list, {queued} queued for detail"
         )
-    return True
+    return next_page, list_done, True
 
 
-def detail_phase(client, writer, progress, done_ids):
-    fetched, failed = 0, 0
-    try:
-        while progress["detail_queue"]:
-            card_id = progress["detail_queue"][0]
-            if card_id not in done_ids:
-                try:
-                    card = client.get(f"/cards/{card_id}")
-                except CreditBudgetExhausted as e:
-                    print(f"Stopping detail phase — {e}")
-                    break
-                except RuntimeError as e:
-                    print(f"Skipping card {card_id}: {e}")
-                    failed += 1
-                else:
-                    writer.add_priced(fetch_prices.flatten_card(card, writer.today))
-                    done_ids.add(card_id)
-                    fetched += 1
-            progress["detail_queue"].pop(0)
+def detail_phase(client, writer, done_ids, deadline=None):
+    queue = writer.store.undetailed_card_ids()
+    print(f"{len(queue)} card(s) queued for detail.")
 
-            if fetched and fetched % 50 == 0:
-                save_json(PROGRESS_PATH, progress)
-                writer.store.sync()  # no-op without Turso; bounds data loss on a crash
-                print(f"  {fetched} card(s) priced one by one, {len(progress['detail_queue'])} left")
-    finally:
-        save_json(PROGRESS_PATH, progress)
-    print(f"Detail phase: {fetched} fetched, {failed} failed, {len(progress['detail_queue'])} left in queue.")
+    fetched = failed = 0
+    buffer: list[dict] = []
+    t_api = t_db = 0.0
+
+    def flush():
+        nonlocal buffer, t_db
+        t0 = time.perf_counter()
+        writer.store.save_batch(buffer)
+        writer.store.sync()  # no-op without Turso; bounds data loss on a crash
+        t_db += time.perf_counter() - t0
+        buffer = []
+
+    for card_id in queue:
+        if card_id in done_ids:
+            continue
+        if deadline and deadline.expired():
+            print("Wall-clock limit reached; flushing and stopping detail phase cleanly.")
+            break
+
+        t0 = time.perf_counter()
+        try:
+            card = client.get(f"/cards/{card_id}")
+        except CreditBudgetExhausted as e:
+            t_api += time.perf_counter() - t0
+            print(f"Stopping detail phase — {e}")
+            break
+        except RuntimeError as e:
+            t_api += time.perf_counter() - t0
+            print(f"Skipping card {card_id}: {e}")
+            failed += 1
+            continue
+        t_api += time.perf_counter() - t0
+
+        buffer.extend(fetch_prices.flatten_card(card, writer.today))
+        done_ids.add(card_id)
+        fetched += 1
+
+        if fetched % BATCH_CARDS == 0:
+            flush()
+            print(
+                f"  {fetched} card(s) priced one by one (avg {t_api / fetched * 1000:.0f}ms/card api, "
+                f"{t_db / fetched * 1000:.0f}ms/card db incl. sync)"
+            )
+
+    flush()
+    print(f"Detail phase: {fetched} fetched, {failed} failed.")
 
 
 def run(
@@ -156,6 +176,7 @@ def run(
     max_pages: int | None = None,
     list_only: bool = False,
     restart: bool = False,
+    deadline: Deadline | None = None,
 ) -> dict:
     """The catalog-growth task: page the full card list into `cards`, then
     (unless list_only) fetch + store prices one by one for cards the list
@@ -165,37 +186,39 @@ def run(
     phase 3. Stops early (without raising) if `client` runs out of credits —
     either the real daily limit, or a soft per-task allocation set via
     client.set_allocation() by an orchestrator sharing today's budget across
-    multiple tasks. Caller owns the Store's lifecycle."""
-    if restart and PROGRESS_PATH.exists():
-        PROGRESS_PATH.unlink()
-    progress = load_progress()
+    multiple tasks — or if `deadline` expires first. Caller owns the Store's
+    lifecycle."""
+    if restart:
+        store.set_catalog_progress(1, False)
+    next_page, list_done = store.get_catalog_progress()
     today = date.today().isoformat()
     done_ids = store.done_card_ids(today)
 
     print(
-        f"List phase {'done' if progress['list_done'] else 'resuming at page ' + str(progress['next_page'])}; "
-        f"{len(progress['detail_queue'])} card(s) queued for detail; "
+        f"List phase {'done' if list_done else 'resuming at page ' + str(next_page)}; "
         f"{len(done_ids)} already priced today."
     )
 
     writer = Writer(store, today)
-    keep_going = list_phase(client, writer, progress, done_ids, max_pages)
+    next_page, list_done, keep_going = list_phase(
+        client, writer, done_ids, max_pages, next_page, list_done, deadline=deadline
+    )
     if keep_going and not list_only:
-        detail_phase(client, writer, progress, done_ids)
+        detail_phase(client, writer, done_ids, deadline=deadline)
 
-    finished = progress["list_done"] and not progress["detail_queue"]
+    remaining = store.undetailed_card_ids()
+    finished = list_done and not remaining
     if finished:
         print("All cards synced.")
-        PROGRESS_PATH.unlink(missing_ok=True)
 
     price_stats = None
     if finished and not list_only:
         print("Catalogue fully discovered — continuing with a price refresh over all cards.")
-        price_stats = fetch_prices.run(client, store)
+        price_stats = fetch_prices.run(client, store, deadline=deadline)
 
     return {
-        "list_done": progress["list_done"],
-        "detail_queue_len": len(progress["detail_queue"]),
+        "list_done": list_done,
+        "detail_queue_len": len(remaining),
         "finished": finished,
         "price_stats": price_stats,
     }
@@ -208,12 +231,25 @@ def main():
         "--list-only", action="store_true", help="skip the detail phase and the price refresh pass"
     )
     ap.add_argument("--restart", action="store_true", help="discard saved progress first")
+    ap.add_argument(
+        "--max-minutes",
+        type=float,
+        default=None,
+        help="wall-clock budget; exit cleanly (final flush) instead of running unbounded",
+    )
     args = ap.parse_args()
 
     store = db.Store()
     client = ApiClient()
     try:
-        stats = run(client, store, max_pages=args.max_pages, list_only=args.list_only, restart=args.restart)
+        stats = run(
+            client,
+            store,
+            max_pages=args.max_pages,
+            list_only=args.list_only,
+            restart=args.restart,
+            deadline=Deadline(args.max_minutes),
+        )
     finally:
         store.close()
 

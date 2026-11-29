@@ -13,41 +13,42 @@ on:
     - cron: "17 13 * * *"
   workflow_dispatch: {}  # allows manual "Run workflow" from the Actions tab
 
-permissions:
-  contents: write  # needed to commit the updated database back to db-storage
+# Guards against two runs overlapping (e.g. a manual dispatch while the cron
+# run is still going) and fighting over the same Turso writes / price_cursor.
+# cancel-in-progress: false so a still-running run is left alone instead of
+# killed mid-write; the new trigger just waits.
+concurrency:
+  group: price-sync
+  cancel-in-progress: false
 
 jobs:
   fetch-prices:
     runs-on: ubuntu-latest
+    # Comfortably under GitHub's own 6h hard cap, with --max-minutes 330
+    # below making the script itself exit cleanly (final flush + sync)
+    # before even this timeout would apply.
+    timeout-minutes: 350
     steps:
       - name: Check out db-storage branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           ref: db-storage
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      # All progress (catalog page/done, detail queue, price cursor) lives in
+      # Turso now (see db.py / sync_all_cards.py) — nothing left in git for
+      # this workflow to commit back, so no write permission or commit step
+      # is needed here any more.
       - name: Sync catalog + fetch today's prices into pokemon.db (hosted on Turso)
         env:
           PKMNPRICES_API_KEY: ${{ secrets.PKMNPRICES_API_KEY }}
           TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
           TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
-        run: python scripts/daily_sync.py
-
-      # pokemon.db itself is gitignored now — it's an embedded replica of the
-      # Turso-hosted database (see db.py), synced over the network instead of
-      # committed to git. This step only commits data/.progress-sync-all.json
-      # (the catalog-discovery resume tracker, which still lives in git).
-      - name: Commit updated progress tracker
-        run: |
-          git config user.name "pkmnprices-bot"
-          git config user.email "actions@users.noreply.github.com"
-          git add data/.progress-sync-all.json
-          git diff --cached --quiet || git commit -m "Daily price update: $(date -u +'%Y-%m-%d')"
-          git push origin HEAD:db-storage
+        run: python scripts/daily_sync.py --max-minutes 330

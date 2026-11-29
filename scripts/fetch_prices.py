@@ -36,18 +36,34 @@ daily refresh of the whole catalogue instead of a one-time backfill. eBay
 fetches resume separately and incrementally within that: each card's `since`
 is the newest ingested_at already stored for it, so a later pass over the
 same card only pays for listings added since the last time it was visited.
+
+Writes (and the cursor) are batched instead of per-card — flushed every
+BATCH_CARDS cards or BATCH_SECONDS seconds, whichever comes first — so a run
+costs a handful of database round trips instead of thousands. A crash
+between flushes re-fetches at most one batch's worth of cards next run
+(their rows were never persisted, so nothing is duplicated); that's the
+tradeoff for not paying a round trip per card. `--max-minutes` bounds how
+long a run goes before it flushes and exits cleanly on its own, so GitHub
+Actions never has to kill it mid-write.
 """
 
+import argparse
+import time
 from datetime import date
 
 import db
-from common import ApiClient, CreditBudgetExhausted
+from common import ApiClient, CreditBudgetExhausted, Deadline
 
 EBAY_PAGE_LIMIT = 20
 # Safety cap so one card with an unexpectedly long eBay sales history can't
 # loop forever / blow the daily credit budget on its own; a card past this
 # cap just picks up the rest via `since` on a later run.
 EBAY_MAX_PAGES = 50
+
+# Batch writes instead of one round trip per card: rows pile up in memory
+# and get flushed together, whichever comes first.
+BATCH_CARDS = 250
+BATCH_SECONDS = 60
 
 
 def flatten_card(card: dict, today: str) -> list[dict]:
@@ -146,14 +162,16 @@ def flatten_ebay_listings(card_id: int, listings: list[dict]) -> list[dict]:
     return rows
 
 
-def run(client: ApiClient, store: db.Store) -> dict:
+def run(client: ApiClient, store: db.Store, deadline: Deadline | None = None) -> dict:
     """The price-history task: TCGplayer + eBay listings for cards in
     `cards`, continuing from the persistent price_cursor (see module
     docstring) rather than restarting from the first card_id every run.
     Stops early (without raising) if `client` runs out of credits — either
     the real daily limit, or a soft per-task allocation set via
     client.set_allocation() by an orchestrator sharing today's budget across
-    multiple tasks. Caller owns the Store's lifecycle."""
+    multiple tasks — or if `deadline` expires first, so a run inside GitHub
+    Actions exits with a final flush instead of getting killed mid-write.
+    Caller owns the Store's lifecycle."""
     today = date.today().isoformat()
     card_ids = store.all_card_ids()
     n = len(card_ids)
@@ -171,49 +189,81 @@ def run(client: ApiClient, store: db.Store) -> dict:
         start = next((i for i, cid in enumerate(card_ids) if cid > cursor), 0)
         print(f"Catalogue has {n} card(s); resuming after card_id {cursor}.")
 
+    # Read once at the start instead of once per card.
+    ebay_since = store.last_ebay_ingested_at_bulk()
+
+    buffer: list[dict] = []
+    last_cursor_id: int | None = None
+    last_flush = time.monotonic()
+    t_api = t_db = 0.0
+
+    def flush():
+        nonlocal buffer, last_flush, last_cursor_id, t_db
+        t0 = time.perf_counter()
+        store.save_batch(buffer, last_cursor_id)
+        store.sync()  # no-op without Turso; bounds data loss on a crash
+        t_db += time.perf_counter() - t0
+        buffer = []
+        last_flush = time.monotonic()
+
     fetched, failed, stopped_early = 0, 0, False
     for offset in range(n):  # at most one full lap per run
+        if deadline and deadline.expired():
+            print("Wall-clock limit reached; flushing and stopping cleanly.")
+            stopped_early = True
+            break
+
         card_id = card_ids[(start + offset) % n]
 
+        t0 = time.perf_counter()
         try:
             card = client.get(f"/cards/{card_id}")
         except CreditBudgetExhausted as e:
+            t_api += time.perf_counter() - t0
             print(f"Stopping price history — {e}")
             stopped_early = True
             break
         except RuntimeError as e:
+            t_api += time.perf_counter() - t0
             print(f"Skipping card {card_id}: {e}")
             failed += 1
-            store.set_price_cursor(card_id)  # move past it either way — don't retry a dead card all day
+            last_cursor_id = card_id  # move past it either way — don't retry a dead card all day
             continue
+        t_api += time.perf_counter() - t0
 
-        rows = flatten_card(card, today)
-        store.save_flat_rows(rows)
+        buffer.extend(flatten_card(card, today))
 
+        t0 = time.perf_counter()
         try:
-            since = store.last_ebay_ingested_at(card_id)
+            since = ebay_since.get(card_id)
             listings = fetch_ebay_listings(client, card_id, since=since)
         except CreditBudgetExhausted as e:
+            t_api += time.perf_counter() - t0
             print(f"Stopping price history — {e}")
-            store.set_price_cursor(card_id)
+            last_cursor_id = card_id
             stopped_early = True
             break
         except RuntimeError as e:
             print(f"Skipping eBay listings for card {card_id}: {e}")
         else:
             if listings:
-                ebay_rows = flatten_ebay_listings(card_id, listings)
-                store.save_prices([db.to_price_history_row(r) for r in ebay_rows])
+                buffer.extend(flatten_ebay_listings(card_id, listings))
+        t_api += time.perf_counter() - t0
 
-        store.set_price_cursor(card_id)
+        last_cursor_id = card_id
         fetched += 1
 
+        if fetched % BATCH_CARDS == 0 or time.monotonic() - last_flush >= BATCH_SECONDS:
+            flush()
+
         if fetched % 50 == 0:
-            store.sync()  # push progress periodically (no-op without Turso) -- bounds data loss on a crash
             print(
-                f"  {fetched} cards fetched "
-                f"(credits used: {client.credits_charged_today}/{client.credits_limit})"
+                f"  {fetched} cards fetched (avg {t_api / fetched * 1000:.0f}ms/card api, "
+                f"{t_db / fetched * 1000:.0f}ms/card db incl. sync; "
+                f"credits used: {client.credits_charged_today}/{client.credits_limit})"
             )
+
+    flush()  # always flush whatever's left, however the loop ended
 
     return {
         "fetched": fetched,
@@ -224,10 +274,19 @@ def run(client: ApiClient, store: db.Store) -> dict:
 
 
 def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument(
+        "--max-minutes",
+        type=float,
+        default=None,
+        help="wall-clock budget; exit cleanly (final flush) instead of running unbounded",
+    )
+    args = ap.parse_args()
+
     store = db.Store()
     client = ApiClient()
     try:
-        stats = run(client, store)
+        stats = run(client, store, deadline=Deadline(args.max_minutes))
     finally:
         store.close()
 

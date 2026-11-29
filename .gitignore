@@ -3,12 +3,11 @@ __pycache__/
 *.pyc
 .venv/
 data/.progress-*.json
-# ...except the multi-day catalog-sync tracker: unlike the per-day files,
-# its whole point is to persist across days/runs. Being gitignored meant
-# every GitHub Actions run (a fresh checkout each time) started over at
-# page 1 instead of resuming, silently re-spending credits on cards already
-# discovered every single day.
-!data/.progress-sync-all.json
+# The multi-day catalog-sync tracker (data/.progress-sync-all.json) used to
+# be excepted from the pattern above so it survived a fresh CI checkout. It's
+# gone now — that progress (catalog page/done, detail queue) lives in Turso
+# instead (sync_state table, see db.py), so it no longer needs a git commit
+# (or its own gitignore exception) to persist across runs.
 
 # Dropped in favor of pokemon.db only: an unbounded, forever-growing,
 # git-committed CSV (raw_json repeated on every price-entry row) produced a

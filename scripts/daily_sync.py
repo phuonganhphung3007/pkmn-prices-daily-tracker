@@ -31,6 +31,7 @@ Usage:
   python scripts/daily_sync.py                      # the daily cron entry point
   python scripts/daily_sync.py --catalog-share 0.3   # give catalog 30% instead of 50%
   python scripts/daily_sync.py --max-pages 20         # also cap catalog list pages this run
+  python scripts/daily_sync.py --max-minutes 330      # wall-clock budget shared by both phases
 """
 
 import argparse
@@ -39,7 +40,7 @@ import os
 import db
 import fetch_prices
 import sync_all_cards
-from common import ApiClient, CreditBudgetExhausted
+from common import ApiClient, CreditBudgetExhausted, Deadline
 
 DEFAULT_CATALOG_SHARE = float(os.environ.get("PKMNPRICES_CATALOG_SHARE", "0.5"))
 
@@ -53,9 +54,17 @@ def main():
         help=f"fraction of today's remaining credits catalog growth claims first (default {DEFAULT_CATALOG_SHARE})",
     )
     ap.add_argument("--max-pages", type=int, default=None, help="cap catalog list pages this run")
+    ap.add_argument(
+        "--max-minutes",
+        type=float,
+        default=None,
+        help="wall-clock budget shared across both phases; exit cleanly (final flush) when it's up "
+        "instead of running until GitHub Actions kills the job",
+    )
     args = ap.parse_args()
     if not 0 <= args.catalog_share <= 1:
         raise SystemExit("--catalog-share must be between 0 and 1")
+    deadline = Deadline(args.max_minutes)
 
     store = db.Store()
     client = ApiClient()
@@ -79,7 +88,7 @@ def main():
 
         print("--- 1. Catalog growth ---")
         client.set_allocation(catalog_budget)
-        catalog_stats = sync_all_cards.run(client, store, max_pages=args.max_pages)
+        catalog_stats = sync_all_cards.run(client, store, max_pages=args.max_pages, deadline=deadline)
         catalog_spent = client.allocation_spent()
         leftover = max(0, catalog_budget - catalog_spent)
         print(
@@ -96,7 +105,7 @@ def main():
 
         print("--- 2. Price history ---")
         client.set_allocation(price_budget + leftover)
-        price_stats = fetch_prices.run(client, store)
+        price_stats = fetch_prices.run(client, store, deadline=deadline)
         print(
             f"Price history: fetched {price_stats['fetched']} card(s), "
             f"{price_stats['failed']} failed/skipped, {price_stats['remaining']} left in this lap.\n"

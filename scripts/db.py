@@ -261,22 +261,56 @@ class Store:
         cur = self.conn.execute("SELECT card_id FROM cards ORDER BY card_id")
         return [r[0] for r in cur.fetchall()]
 
+    def get_state(self, key: str) -> str | None:
+        row = self.conn.execute("SELECT value FROM sync_state WHERE key = ?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def set_state(self, key: str, value: str):
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO sync_state (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+
     def get_price_cursor(self) -> int | None:
         """The last card_id fetch_prices.py attempted, across all days —
         None if it has never run. Lets a new day continue right after where
         the previous one stopped instead of restarting from the first card
         in `cards` (which would otherwise never get past the first chunk of
         the catalogue, day after day)."""
-        row = self.conn.execute("SELECT value FROM sync_state WHERE key = 'price_cursor'").fetchone()
-        return int(row[0]) if row else None
+        value = self.get_state("price_cursor")
+        return int(value) if value is not None else None
 
     def set_price_cursor(self, card_id: int):
-        with self.conn:
-            self.conn.execute(
-                "INSERT INTO sync_state (key, value) VALUES ('price_cursor', ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (str(card_id),),
-            )
+        self.set_state("price_cursor", str(card_id))
+
+    def get_catalog_progress(self) -> tuple[int, bool]:
+        """(next_page, list_done) for sync_all_cards.py's list phase,
+        persisted in Turso (sync_state) instead of a JSON file so it survives
+        a fresh CI checkout without needing a git commit — and so it never
+        grows into a multi-hundred-KB blob that itself has to be committed
+        and diffed every run (data/.progress-sync-all.json did, at 900KB+)."""
+        next_page = self.get_state("catalog_next_page")
+        list_done = self.get_state("catalog_list_done")
+        return (int(next_page) if next_page is not None else 1, list_done == "1")
+
+    def set_catalog_progress(self, next_page: int, list_done: bool):
+        self.set_state("catalog_next_page", str(next_page))
+        self.set_state("catalog_list_done", "1" if list_done else "0")
+
+    def undetailed_card_ids(self) -> list[int]:
+        """card_ids in `cards` with no price_history row at all yet — the
+        detail-fetch queue for sync_all_cards.py's detail phase, computed
+        from the database instead of a separately maintained JSON queue.
+        Every card that's ever been priced (even with zero prices) already
+        has at least one price_history row (see flatten_card), so this is
+        exactly the cards phase 1/2 haven't reached yet."""
+        cur = self.conn.execute(
+            "SELECT card_id FROM cards WHERE card_id NOT IN "
+            "(SELECT DISTINCT card_id FROM price_history) ORDER BY card_id"
+        )
+        return [r[0] for r in cur.fetchall()]
 
     def last_ebay_ingested_at(self, card_id: int) -> str | None:
         """The most recent eBay ingested_at already stored for this card, so
@@ -288,6 +322,16 @@ class Store:
             (card_id,),
         ).fetchone()
         return row[0] if row and row[0] else None
+
+    def last_ebay_ingested_at_bulk(self) -> dict[int, str]:
+        """Same as last_ebay_ingested_at(), but for every card_id with at
+        least one eBay row, in one query — read once at the start of a run
+        instead of once per card."""
+        cur = self.conn.execute(
+            "SELECT card_id, MAX(price_created_at) FROM price_history "
+            "WHERE price_source = 'ebay' GROUP BY card_id"
+        )
+        return {r[0]: r[1] for r in cur.fetchall() if r[1]}
 
     def upsert_cards(self, card_rows: list[dict]):
         """Insert new cards, update existing ones by card_id. A NULL in the
@@ -330,3 +374,16 @@ class Store:
         """Convenience: card upsert + price rows from flatten_card() output."""
         self.upsert_cards([to_card_row(r) for r in flat_rows])
         self.save_prices([to_price_history_row(r) for r in flat_rows])
+
+    def save_batch(self, flat_rows: list[dict], cursor_card_id: int | None = None):
+        """Like save_flat_rows, plus (optionally) advancing the price
+        cursor, meant to be called once per batch of many cards' rows
+        instead of once per card — a handful of round trips per run instead
+        of thousands. flat_rows may mix flatten_card() and
+        flatten_ebay_listings() shapes; running an eBay-only row (no name/
+        number/rarity) through to_card_row is harmless since upsert_cards'
+        COALESCE never lets a NULL overwrite metadata already on file."""
+        if flat_rows:
+            self.save_flat_rows(flat_rows)
+        if cursor_card_id is not None:
+            self.set_price_cursor(cursor_card_id)
