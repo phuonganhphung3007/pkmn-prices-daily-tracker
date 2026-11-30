@@ -212,6 +212,7 @@ class Store:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.replica = bool(TURSO_DATABASE_URL and TURSO_AUTH_TOKEN)
         if self.replica:
+            self._drop_orphaned_sync_metadata()
             self.conn = libsql.connect(
                 str(self.path), sync_url=TURSO_DATABASE_URL, auth_token=TURSO_AUTH_TOKEN
             )
@@ -221,6 +222,20 @@ class Store:
         self.conn.executescript(SCHEMA)
         self._migrate()
         self.sync()  # push schema (no-op unless this is a brand-new remote database)
+
+    def _drop_orphaned_sync_metadata(self):
+        """libsql refuses to open an embedded replica when its sync-state
+        sidecar (<db>-info) exists but the db file itself doesn't ("invalid
+        local state: metadata file exists but db file does not"). That happens
+        after a fresh checkout that still carries stale sidecars, or after the
+        .db was deleted by hand. The remote Turso DB is the source of truth,
+        so just drop the orphans and let connect() + sync() re-pull."""
+        if self.path.exists():
+            return
+        for suffix in ("-info", "-shm", "-wal"):
+            orphan = self.path.with_name(self.path.name + suffix)
+            if orphan.exists():
+                orphan.unlink()
 
     def sync(self):
         """Reconcile the local replica with the remote Turso database (both
