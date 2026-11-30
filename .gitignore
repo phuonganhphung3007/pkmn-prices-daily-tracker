@@ -15,6 +15,10 @@ data/.progress-*.json
 data/master_prices.csv
 data/snapshots/*.csv
 data/pokemon.db
+data/pokemon.db-shm
+data/pokemon.db-wal
+data/pokemon.db-info
+
 
 # Local-only AI-agent instructions, not shared via the repo.
 CLAUDE.md
