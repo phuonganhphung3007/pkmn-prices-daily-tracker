@@ -8,8 +8,12 @@ TURSO_AUTH_TOKEN are set:
     (PKMNPRICES_DB_PATH, default data/pokemon.db) at full local speed, but
     it's synced with a Turso-hosted database via Store.sync() — called once
     on connect (pull), once more after schema setup (push, for a brand-new
-    database), and periodically by the long-running loops in
-    fetch_prices.py / sync_all_cards.py. The *remote* database is the real
+    database), at the start of each task (so it sees what the previous task
+    wrote), and on close. NOT after every write batch any more: in an
+    embedded replica every write is already sent straight to the remote
+    primary, so sync() adds no durability — it only pulls those same rows
+    back into the local file, and doing that per batch was a large share of
+    each run's wall-clock. The *remote* database is the real
     source of truth; the local file is a fast, disposable cache of it — in
     particular it is gitignored and no longer committed, which is what
     actually fixes the "pokemon.db keeps growing past GitHub's file-size
@@ -56,6 +60,15 @@ from common import DATA_DIR
 DB_PATH = Path(os.environ.get("PKMNPRICES_DB_PATH", DATA_DIR / "pokemon.db"))
 TURSO_DATABASE_URL = os.environ.get("TURSO_DATABASE_URL")
 TURSO_AUTH_TOKEN = os.environ.get("TURSO_AUTH_TOKEN")
+
+# Rows per multi-row INSERT. Each statement is one network round trip to
+# the Turso primary, so packing many rows into one statement (instead of
+# executemany's one-statement-per-row) is the main write speed-up. Sized so
+# rows * columns stays under 999 bound parameters — the most conservative
+# SQLite limit — whatever libsql build is installed.
+MAX_SQL_PARAMS = 999
+# Card ids per local lookup when filtering out unchanged card rows.
+READ_CHUNK = 500
 
 CARD_COLUMNS = ["card_id", "tcg_player_id", "set_id", "name", "card_number", "rarity", "card_type"]
 PRICE_COLUMNS = [
@@ -147,6 +160,16 @@ CREATE TABLE IF NOT EXISTS sync_state (
     value TEXT
 );
 """
+
+
+def _chunks(seq, size):
+    for i in range(0, len(seq), size):
+        yield seq[i : i + size]
+
+
+def _values_clause(n_cols: int, n_rows: int) -> str:
+    row = "(" + ", ".join("?" for _ in range(n_cols)) + ")"
+    return ", ".join(row for _ in range(n_rows))
 
 
 def _blank(v):
@@ -348,42 +371,110 @@ class Store:
         )
         return {r[0]: r[1] for r in cur.fetchall() if r[1]}
 
-    def upsert_cards(self, card_rows: list[dict]):
-        """Insert new cards, update existing ones by card_id. A NULL in the
-        incoming row never overwrites a known value (e.g. a GET /v1/cards list
-        item has no card_type, but an earlier detail fetch may have stored it)."""
-        rows = {r["card_id"]: r for r in card_rows if r.get("card_id") is not None}
-        if not rows:
-            return
+    def _changed_card_values(self, card_rows: list[dict]) -> list[tuple]:
+        """Collapse card_rows to one tuple per card_id (a later non-NULL
+        value wins over an earlier one; a NULL never wins), then drop any
+        card whose stored row would come out of the upsert unchanged.
+
+        That lookup is a local read (microseconds on the replica file) and
+        saves a remote write per card on the daily price refresh, where the
+        metadata almost never changes — fewer round trips, and fewer rows
+        written against the Turso plan's quota. A card the local replica
+        doesn't show yet (e.g. written earlier this run, before the next
+        sync) is simply upserted, which is harmless. Note this means
+        cards.updated_at now marks the last real change, not the last visit."""
+        merged: dict[int, list] = {}
+        for r in card_rows:
+            cid = r.get("card_id")
+            if cid is None:
+                continue
+            new = [r.get(c) for c in CARD_COLUMNS]
+            cur = merged.get(cid)
+            if cur is None:
+                merged[cid] = new
+            else:
+                merged[cid] = [n if n is not None else o for n, o in zip(new, cur)]
+        if not merged:
+            return []
+
+        stored: dict[int, tuple] = {}
+        ids = list(merged)
         cols = ", ".join(CARD_COLUMNS)
-        placeholders = ", ".join("?" for _ in CARD_COLUMNS)
+        for chunk in _chunks(ids, READ_CHUNK):
+            q = f"SELECT {cols} FROM cards WHERE card_id IN ({', '.join('?' for _ in chunk)})"
+            for row in self.conn.execute(q, tuple(chunk)).fetchall():
+                stored[row[0]] = tuple(row)
+
+        out = []
+        for cid, new in merged.items():
+            old = stored.get(cid)
+            if old is not None:
+                after = tuple(n if n is not None else o for n, o in zip(new, old))
+                if after == old:
+                    continue
+            out.append(tuple(new))
+        return out
+
+    def _write_cards(self, values: list[tuple]):
+        """Multi-row upsert, a few hundred cards per statement/round trip.
+        A NULL in the incoming row never overwrites a known value (e.g. a
+        GET /v1/cards list item has no card_type, but an earlier detail
+        fetch may have stored it)."""
+        cols = ", ".join(CARD_COLUMNS)
         updates = ", ".join(
             f"{c} = COALESCE(excluded.{c}, cards.{c})" for c in CARD_COLUMNS if c != "card_id"
         )
-        # libsql's executemany wants positional (?) params as tuples, not
-        # dicts with named (:col) placeholders — unlike stdlib sqlite3.
-        values = [tuple(r.get(c) for c in CARD_COLUMNS) for r in rows.values()]
-        with self.conn:
-            self.conn.executemany(
-                f"""INSERT INTO cards ({cols}) VALUES ({placeholders})
+        per_stmt = MAX_SQL_PARAMS // len(CARD_COLUMNS)
+        for chunk in _chunks(values, per_stmt):
+            # libsql wants positional (?) params as one flat tuple.
+            params = tuple(v for row in chunk for v in row)
+            self.conn.execute(
+                f"""INSERT INTO cards ({cols}) VALUES {_values_clause(len(CARD_COLUMNS), len(chunk))}
                     ON CONFLICT(card_id) DO UPDATE SET {updates},
                         updated_at = CURRENT_TIMESTAMP""",
-                values,
+                params,
             )
+
+    def _write_prices(self, values: list[tuple]):
+        """Multi-row INSERT OR REPLACE: a row with the same (card, date,
+        source, condition, variant, external_id) replaces the old one, so
+        re-loads stay idempotent. Within one statement rows apply in order,
+        so a later duplicate wins exactly as it did with executemany."""
+        cols = ", ".join(PRICE_COLUMNS)
+        per_stmt = MAX_SQL_PARAMS // len(PRICE_COLUMNS)
+        for chunk in _chunks(values, per_stmt):
+            params = tuple(v for row in chunk for v in row)
+            self.conn.execute(
+                f"INSERT OR REPLACE INTO price_history ({cols}) VALUES "
+                f"{_values_clause(len(PRICE_COLUMNS), len(chunk))}",
+                params,
+            )
+
+    @staticmethod
+    def _price_values(price_rows: list[dict]) -> list[tuple]:
+        return [
+            tuple(r.get(c) for c in PRICE_COLUMNS)
+            for r in price_rows
+            if r.get("card_id") is not None and r.get("price_date")
+        ]
+
+    def upsert_cards(self, card_rows: list[dict]):
+        """Insert new cards, update changed ones by card_id (unchanged ones
+        are skipped — see _changed_card_values)."""
+        values = self._changed_card_values(card_rows)
+        if not values:
+            return
+        with self.conn:
+            self._write_cards(values)
 
     def save_prices(self, price_rows: list[dict]):
         """Insert price rows; a row with the same (card, date, source,
         condition, variant) replaces the old one, so re-loads are idempotent."""
-        rows = [r for r in price_rows if r.get("card_id") is not None and r.get("price_date")]
-        if not rows:
+        values = self._price_values(price_rows)
+        if not values:
             return
-        cols = ", ".join(PRICE_COLUMNS)
-        placeholders = ", ".join("?" for _ in PRICE_COLUMNS)
-        values = [tuple(r.get(c) for c in PRICE_COLUMNS) for r in rows]
         with self.conn:
-            self.conn.executemany(
-                f"INSERT OR REPLACE INTO price_history ({cols}) VALUES ({placeholders})", values
-            )
+            self._write_prices(values)
 
     def save_flat_rows(self, flat_rows: list[dict]):
         """Convenience: card upsert + price rows from flatten_card() output."""
@@ -393,8 +484,8 @@ class Store:
     def save_batch(self, flat_rows: list[dict], cursor_card_id: int | None = None):
         """Like save_flat_rows, plus (optionally) advancing the price
         cursor, meant to be called once per batch of many cards' rows
-        instead of once per card — a handful of round trips per run instead
-        of thousands. flat_rows may mix flatten_card() and
+        instead of once per card. Cards first, then prices, then the cursor,
+        so the cursor never moves past rows that weren't saved. flat_rows may mix flatten_card() and
         flatten_ebay_listings() shapes; running an eBay-only row (no name/
         number/rarity) through to_card_row is harmless since upsert_cards'
         COALESCE never lets a NULL overwrite metadata already on file."""

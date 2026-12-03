@@ -32,6 +32,12 @@ Usage:
   python scripts/daily_sync.py --catalog-share 0.3   # give catalog 30% instead of 50%
   python scripts/daily_sync.py --max-pages 20         # also cap catalog list pages this run
   python scripts/daily_sync.py --max-minutes 330      # wall-clock budget shared by both phases
+  python scripts/daily_sync.py --catalog-time-share 0.4  # catalog may use at most 40% of that time
+
+Time is split the same way credits are: catalog growth may use at most
+--catalog-time-share of the wall-clock budget, and price history gets the
+rest (plus whatever catalog growth didn't use). Without this, a slow catalog
+phase could eat the whole --max-minutes and leave price history 0 cards.
 """
 
 import argparse
@@ -43,6 +49,7 @@ import sync_all_cards
 from common import ApiClient, CreditBudgetExhausted, Deadline
 
 DEFAULT_CATALOG_SHARE = float(os.environ.get("PKMNPRICES_CATALOG_SHARE", "0.5"))
+DEFAULT_CATALOG_TIME_SHARE = float(os.environ.get("PKMNPRICES_CATALOG_TIME_SHARE", "0.5"))
 
 
 def main():
@@ -52,6 +59,13 @@ def main():
         type=float,
         default=DEFAULT_CATALOG_SHARE,
         help=f"fraction of today's remaining credits catalog growth claims first (default {DEFAULT_CATALOG_SHARE})",
+    )
+    ap.add_argument(
+        "--catalog-time-share",
+        type=float,
+        default=DEFAULT_CATALOG_TIME_SHARE,
+        help=f"fraction of --max-minutes catalog growth may use (default {DEFAULT_CATALOG_TIME_SHARE}); "
+        "price history gets the rest",
     )
     ap.add_argument("--max-pages", type=int, default=None, help="cap catalog list pages this run")
     ap.add_argument(
@@ -64,6 +78,8 @@ def main():
     args = ap.parse_args()
     if not 0 <= args.catalog_share <= 1:
         raise SystemExit("--catalog-share must be between 0 and 1")
+    if not 0 <= args.catalog_time_share <= 1:
+        raise SystemExit("--catalog-time-share must be between 0 and 1")
     deadline = Deadline(args.max_minutes)
 
     store = db.Store()
@@ -88,7 +104,10 @@ def main():
 
         print("--- 1. Catalog growth ---")
         client.set_allocation(catalog_budget)
-        catalog_stats = sync_all_cards.run(client, store, max_pages=args.max_pages, deadline=deadline)
+        catalog_deadline = deadline.fraction(args.catalog_time_share)
+        catalog_stats = sync_all_cards.run(
+            client, store, max_pages=args.max_pages, deadline=catalog_deadline
+        )
         catalog_spent = client.allocation_spent()
         leftover = max(0, catalog_budget - catalog_spent)
         print(

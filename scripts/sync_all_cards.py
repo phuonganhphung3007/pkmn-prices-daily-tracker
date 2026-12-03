@@ -40,7 +40,7 @@ from datetime import date
 
 import db
 import fetch_prices
-from common import ApiClient, CreditBudgetExhausted, Deadline
+from common import ApiClient, CreditBudgetExhausted, Deadline, Prefetcher
 
 PER_PAGE = 100
 # Batch detail-phase writes instead of one round trip per card.
@@ -54,16 +54,21 @@ class Writer:
         self.store = store
         self.today = today
         self.card_rows: list[dict] = []
+        self.priced_rows: list[dict] = []
 
     def add_card_only(self, flat_row: dict):
         self.card_rows.append(db.to_card_row(flat_row))
 
     def add_priced(self, flat_rows: list[dict]):
-        self.store.save_flat_rows(flat_rows)
+        # Buffered and written once per page in flush(), instead of a
+        # separate set of round trips per priced list item.
+        self.priced_rows.extend(flat_rows)
 
     def flush(self):
         self.store.upsert_cards(self.card_rows)
+        self.store.save_flat_rows(self.priced_rows)
         self.card_rows.clear()
+        self.priced_rows.clear()
 
 
 def list_phase(client, writer, done_ids, max_pages, next_page, list_done, deadline=None):
@@ -103,8 +108,7 @@ def list_phase(client, writer, done_ids, max_pages, next_page, list_done, deadli
             else:
                 writer.add_card_only(fetch_prices.flatten_card(item, writer.today)[0])
                 queued += 1
-        writer.flush()
-        writer.store.sync()  # no-op without Turso; bounds data loss on a crash
+        writer.flush()  # writes go straight to the Turso primary; no sync() needed for durability
 
         total_pages = resp["pagination"]["total_pages"]
         next_page = page + 1
@@ -120,55 +124,58 @@ def list_phase(client, writer, done_ids, max_pages, next_page, list_done, deadli
 
 def detail_phase(client, writer, done_ids, deadline=None):
     queue = writer.store.undetailed_card_ids()
+    todo = [cid for cid in queue if cid not in done_ids]
     print(f"{len(queue)} card(s) queued for detail.")
 
     fetched = failed = 0
     buffer: list[dict] = []
     t_api = t_db = 0.0
+    t_start = time.perf_counter()
 
     def flush():
         nonlocal buffer, t_db
         t0 = time.perf_counter()
         writer.store.save_batch(buffer)
-        writer.store.sync()  # no-op without Turso; bounds data loss on a crash
         t_db += time.perf_counter() - t0
         buffer = []
 
-    for card_id in queue:
-        if card_id in done_ids:
-            continue
-        if deadline and deadline.expired():
-            print("Wall-clock limit reached; flushing and stopping detail phase cleanly.")
-            break
+    def rate():
+        mins = (time.perf_counter() - t_start) / 60
+        return fetched / mins if mins > 0 else 0.0
 
-        t0 = time.perf_counter()
-        try:
-            card = client.get(f"/cards/{card_id}")
-        except CreditBudgetExhausted as e:
-            t_api += time.perf_counter() - t0
-            print(f"Stopping detail phase — {e}")
-            break
-        except RuntimeError as e:
-            t_api += time.perf_counter() - t0
-            print(f"Skipping card {card_id}: {e}")
-            failed += 1
-            continue
-        t_api += time.perf_counter() - t0
+    # API calls run on a background thread (see common.Prefetcher) so they
+    # keep going while a batch is being written here.
+    pf = Prefetcher(todo, lambda cid: client.get(f"/cards/{cid}"), deadline=deadline)
+    try:
+        for card_id, card, err, secs in pf:
+            t_api += secs
+            if err is not None:
+                if not isinstance(err, RuntimeError):
+                    raise err
+                print(f"Skipping card {card_id}: {err}")
+                failed += 1
+                continue
 
-        buffer.extend(fetch_prices.flatten_card(card, writer.today))
-        done_ids.add(card_id)
-        fetched += 1
+            buffer.extend(fetch_prices.flatten_card(card, writer.today))
+            done_ids.add(card_id)
+            fetched += 1
 
-        if fetched % BATCH_CARDS == 0:
-            flush()
-            print(
-                f"  {fetched} card(s) priced one by one (avg {t_api / fetched * 1000:.0f}ms/card api, "
-                f"{t_db / fetched * 1000:.0f}ms/card db incl. sync)"
-            )
+            if fetched % BATCH_CARDS == 0:
+                flush()
+                print(
+                    f"  {fetched} card(s) priced one by one ({rate():.0f} cards/min; "
+                    f"avg {t_api / fetched * 1000:.0f}ms/card api, {t_db / fetched * 1000:.0f}ms/card db write; "
+                    f"credits used: {client.credits_charged_today}/{client.credits_limit})"
+                )
+    finally:
+        pf.close()
 
     flush()
+    if pf.stop_reason:
+        print(f"Stopping detail phase — {pf.stop_reason.rstrip('.')}; flushed cleanly.")
     avg = (
-        f", avg {t_api / fetched * 1000:.0f}ms/card api, {t_db / fetched * 1000:.0f}ms/card db incl. sync"
+        f", {rate():.0f} cards/min, avg {t_api / fetched * 1000:.0f}ms/card api, "
+        f"{t_db / fetched * 1000:.0f}ms/card db write"
         if fetched
         else ""
     )
@@ -211,6 +218,7 @@ def run(
     if keep_going and not list_only:
         detail_phase(client, writer, done_ids, deadline=deadline)
 
+    store.sync()  # pull this run's writes into the local replica so the queue count below is current
     remaining = store.undetailed_card_ids()
     finished = list_done and not remaining
     if finished:

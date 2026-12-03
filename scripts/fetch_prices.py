@@ -38,8 +38,10 @@ is the newest ingested_at already stored for it, so a later pass over the
 same card only pays for listings added since the last time it was visited.
 
 Writes (and the cursor) are batched instead of per-card — flushed every
-BATCH_CARDS cards or BATCH_SECONDS seconds, whichever comes first — so a run
-costs a handful of database round trips instead of thousands. A crash
+BATCH_CARDS cards or BATCH_SECONDS seconds, whichever comes first — and each
+flush packs many rows into each INSERT (see db.py), so a run costs a handful
+of database round trips instead of thousands. API calls run on a background
+thread (common.Prefetcher) so they keep going while a batch is written. A crash
 between flushes re-fetches at most one batch's worth of cards next run
 (their rows were never persisted, so nothing is duplicated); that's the
 tradeoff for not paying a round trip per card. `--max-minutes` bounds how
@@ -52,7 +54,7 @@ import time
 from datetime import date
 
 import db
-from common import ApiClient, CreditBudgetExhausted, Deadline
+from common import ApiClient, CreditBudgetExhausted, Deadline, Prefetcher, StopAfter
 
 EBAY_PAGE_LIMIT = 20
 # Safety caps so one card with an unexpectedly long eBay sales history can't
@@ -195,6 +197,7 @@ def run(client: ApiClient, store: db.Store, deadline: Deadline | None = None) ->
     Actions exits with a final flush instead of getting killed mid-write.
     Caller owns the Store's lifecycle."""
     today = date.today().isoformat()
+    store.sync()  # pull anything the catalog phase wrote this run (new cards, cursor)
     card_ids = store.all_card_ids()
     n = len(card_ids)
     if n == 0:
@@ -218,79 +221,77 @@ def run(client: ApiClient, store: db.Store, deadline: Deadline | None = None) ->
     last_cursor_id: int | None = None
     last_flush = time.monotonic()
     t_api = t_db = 0.0
+    t_start = time.perf_counter()
 
     def flush():
-        nonlocal buffer, last_flush, last_cursor_id, t_db
+        nonlocal buffer, last_flush, t_db
         t0 = time.perf_counter()
-        store.save_batch(buffer, last_cursor_id)
-        store.sync()  # no-op without Turso; bounds data loss on a crash
+        store.save_batch(buffer, last_cursor_id)  # writes go straight to the Turso primary
         t_db += time.perf_counter() - t0
         buffer = []
         last_flush = time.monotonic()
 
-    fetched, failed, stopped_early = 0, 0, False
-    for offset in range(n):  # at most one full lap per run
-        if deadline and deadline.expired():
-            print("Wall-clock limit reached; flushing and stopping cleanly.")
-            stopped_early = True
-            break
-
-        card_id = card_ids[(start + offset) % n]
-
-        t0 = time.perf_counter()
+    def fetch(card_id):
+        """Runs on the Prefetcher thread. Returns (card, listings, ebay_error).
+        A RuntimeError on the card itself is handed back as a skip; running
+        out of credits on the card stops before it; running out during its
+        eBay pages still keeps its TCGplayer prices, then stops."""
+        card = client.get(f"/cards/{card_id}")
         try:
-            card = client.get(f"/cards/{card_id}")
+            listings = fetch_ebay_listings(client, card_id, since=ebay_since.get(card_id))
         except CreditBudgetExhausted as e:
-            t_api += time.perf_counter() - t0
-            print(f"Stopping price history — {e}")
-            stopped_early = True
-            break
+            raise StopAfter((card, None, None), str(e))
         except RuntimeError as e:
-            t_api += time.perf_counter() - t0
-            print(f"Skipping card {card_id}: {e}")
-            failed += 1
-            last_cursor_id = card_id  # move past it either way — don't retry a dead card all day
-            continue
-        t_api += time.perf_counter() - t0
+            return card, None, e
+        return card, listings, None
 
-        buffer.extend(flatten_card(card, today))
+    order = [card_ids[(start + offset) % n] for offset in range(n)]  # at most one full lap per run
+    fetched, failed = 0, 0
+    pf = Prefetcher(order, fetch, deadline=deadline)
+    try:
+        for card_id, res, err, secs in pf:
+            t_api += secs
+            if err is not None:
+                if not isinstance(err, RuntimeError):
+                    raise err
+                print(f"Skipping card {card_id}: {err}")
+                failed += 1
+                last_cursor_id = card_id  # move past it either way — don't retry a dead card all day
+                continue
 
-        t0 = time.perf_counter()
-        try:
-            since = ebay_since.get(card_id)
-            listings = fetch_ebay_listings(client, card_id, since=since)
-        except CreditBudgetExhausted as e:
-            t_api += time.perf_counter() - t0
-            print(f"Stopping price history — {e}")
-            last_cursor_id = card_id
-            stopped_early = True
-            break
-        except RuntimeError as e:
-            print(f"Skipping eBay listings for card {card_id}: {e}")
-        else:
-            if listings:
+            card, listings, ebay_err = res
+            buffer.extend(flatten_card(card, today))
+            if ebay_err is not None:
+                print(f"Skipping eBay listings for card {card_id}: {ebay_err}")
+            elif listings:
                 buffer.extend(flatten_ebay_listings(card_id, listings))
-        t_api += time.perf_counter() - t0
 
-        last_cursor_id = card_id
-        fetched += 1
+            last_cursor_id = card_id
+            fetched += 1
 
-        if fetched % BATCH_CARDS == 0 or time.monotonic() - last_flush >= BATCH_SECONDS:
-            flush()
+            if fetched % BATCH_CARDS == 0 or time.monotonic() - last_flush >= BATCH_SECONDS:
+                flush()
 
-        if fetched % 50 == 0:
-            print(
-                f"  {fetched} cards fetched (avg {t_api / fetched * 1000:.0f}ms/card api, "
-                f"{t_db / fetched * 1000:.0f}ms/card db incl. sync; "
-                f"credits used: {client.credits_charged_today}/{client.credits_limit})"
-            )
+            if fetched % 50 == 0:
+                mins = (time.perf_counter() - t_start) / 60
+                print(
+                    f"  {fetched} cards fetched ({fetched / mins:.0f} cards/min; "
+                    f"avg {t_api / fetched * 1000:.0f}ms/card api, "
+                    f"{t_db / fetched * 1000:.0f}ms/card db write; "
+                    f"credits used: {client.credits_charged_today}/{client.credits_limit})"
+                )
+    finally:
+        pf.close()
 
     flush()  # always flush whatever's left, however the loop ended
+    stopped_early = pf.stop_reason is not None
+    if stopped_early:
+        print(f"Stopping price history — {pf.stop_reason.rstrip('.')}; flushed cleanly.")
 
     if fetched:
         print(
             f"Final: {fetched} card(s) this run, avg {t_api / fetched * 1000:.0f}ms/card api, "
-            f"{t_db / fetched * 1000:.0f}ms/card db incl. sync"
+            f"{t_db / fetched * 1000:.0f}ms/card db write"
         )
 
     return {

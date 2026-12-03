@@ -12,6 +12,8 @@ Handles:
 """
 
 import os
+import queue
+import threading
 import time
 import json
 import sys
@@ -60,6 +62,105 @@ class Deadline:
 
     def expired(self) -> bool:
         return self.at is not None and time.monotonic() >= self.at
+
+    def fraction(self, share: float) -> "Deadline":
+        """A sub-deadline ending after `share` of the time still left on this
+        one (never later than this one). daily_sync.py uses it to cap the
+        catalog phase's wall-clock the same way it caps its credits, so the
+        price-history phase always gets its turn instead of finding the
+        shared deadline already expired."""
+        sub = Deadline(None)
+        if self.at is not None:
+            now = time.monotonic()
+            sub.at = now + max(0.0, self.at - now) * share
+        return sub
+
+
+class StopAfter(Exception):
+    """Raised by a Prefetcher fetch function to hand back one last result
+    and then stop (e.g. a card's TCGplayer prices came back but the credit
+    budget ran out during its eBay pages)."""
+
+    def __init__(self, result, reason: str):
+        super().__init__(reason)
+        self.result = result
+        self.reason = reason
+
+
+class Prefetcher:
+    """Runs fetch(item) for each item, in order, on ONE background thread,
+    so API calls keep going while the main thread writes finished batches to
+    the database. The API's 60 requests/min limit is use-it-or-lose-it:
+    before this, every second spent in a DB flush was a second of rate
+    budget thrown away.
+
+    Deliberately a single producer thread: the rate limit is account-wide,
+    so more API threads would only earn 429s. The database stays on the
+    main thread (one writer, and the libsql connection is never shared
+    across threads).
+
+    Iterate it to get (item, result, error, seconds) tuples in item order.
+    error is None on success, or the exception fetch raised (the caller
+    decides which are skippable). The producer stops by itself — after
+    queueing everything already fetched, so no paid-for result is dropped —
+    when the deadline expires or fetch raises CreditBudgetExhausted /
+    StopAfter; stop_reason then says why. Always close() it (try/finally)."""
+
+    _DONE = object()
+
+    def __init__(self, items, fetch, deadline: "Deadline | None" = None, maxsize: int = 500):
+        self._q: queue.Queue = queue.Queue(maxsize=maxsize)
+        self._stop = threading.Event()
+        self.stop_reason: str | None = None
+        self._thread = threading.Thread(
+            target=self._run, args=(list(items), fetch, deadline), daemon=True
+        )
+        self._thread.start()
+
+    def _put(self, x) -> bool:
+        while not self._stop.is_set():
+            try:
+                self._q.put(x, timeout=0.5)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _run(self, items, fetch, deadline):
+        try:
+            for item in items:
+                if self._stop.is_set():
+                    return
+                if deadline and deadline.expired():
+                    self.stop_reason = "Wall-clock limit reached"
+                    return
+                t0 = time.perf_counter()
+                try:
+                    result, err = fetch(item), None
+                except StopAfter as s:
+                    self._put((item, s.result, None, time.perf_counter() - t0))
+                    self.stop_reason = s.reason
+                    return
+                except CreditBudgetExhausted as e:
+                    self.stop_reason = str(e)
+                    return
+                except Exception as e:  # handed to the consumer to judge
+                    result, err = None, e
+                if not self._put((item, result, err, time.perf_counter() - t0)):
+                    return
+        finally:
+            self._put(self._DONE)
+
+    def __iter__(self):
+        while True:
+            x = self._q.get()
+            if x is self._DONE:
+                return
+            yield x
+
+    def close(self):
+        self._stop.set()
+        self._thread.join(timeout=120)
 
 
 class ApiClient:
