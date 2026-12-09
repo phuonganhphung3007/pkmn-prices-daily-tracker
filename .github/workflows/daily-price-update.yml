@@ -8,9 +8,8 @@ name: Daily Pokémon Price Update
 
 on:
   schedule:
-    # 13:17 UTC daily — arbitrary off-peak minute to avoid the top-of-hour
-    # crowd on GitHub's shared runners. Adjust to your timezone as needed.
-    - cron: "17 13 * * *"
+    # 00:30 UTC daily = 08:30 GMT+8.
+    - cron: "30 0 * * *"
   workflow_dispatch: {}  # allows manual "Run workflow" from the Actions tab
 
 # Guards against two runs overlapping (e.g. a manual dispatch while the cron
