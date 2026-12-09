@@ -50,6 +50,7 @@ collapsed away.
 """
 
 import os
+import time
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -69,6 +70,34 @@ TURSO_AUTH_TOKEN = os.environ.get("TURSO_AUTH_TOKEN")
 MAX_SQL_PARAMS = 999
 # Card ids per local lookup when filtering out unchanged card rows.
 READ_CHUNK = 500
+
+# Retries for a transient Hrana/network failure against the Turso primary —
+# seen in practice as a plain ValueError ("Hrana: http error: connection
+# closed before message completed") several hours into a run, apparently
+# from Turso dropping a long-lived embedded-replica connection mid-write.
+# Without a retry, that one flaky request crashed the whole job and lost the
+# exit-code-0 for an otherwise fully successful multi-hour run.
+DB_RETRY_ATTEMPTS = 5
+DB_RETRY_BACKOFF = 2  # seconds, doubles each attempt, capped below
+
+# Substrings of the lower-cased error message that mark it as transient
+# (network/connection-level) rather than a real data or SQL bug. Only these
+# get retried — anything else is retried would just hide a genuine bug.
+_TRANSIENT_DB_ERROR_MARKERS = (
+    "connection closed",
+    "http error",
+    "connection reset",
+    "broken pipe",
+    "timed out",
+    "timeout",
+)
+
+
+def _is_transient_db_error(exc: Exception) -> bool:
+    if not isinstance(exc, ValueError):
+        return False
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _TRANSIENT_DB_ERROR_MARKERS)
 
 CARD_COLUMNS = ["card_id", "tcg_player_id", "set_id", "name", "card_number", "rarity", "card_type"]
 PRICE_COLUMNS = [
@@ -265,7 +294,50 @@ class Store:
         directions). A no-op when there's no TURSO_DATABASE_URL/AUTH_TOKEN —
         callers never need to check self.replica themselves."""
         if self.replica:
-            self.conn.sync()
+            self._retrying(lambda: self.conn.sync(), in_transaction=False)
+
+    def _reconnect(self):
+        """Drop and reopen the libsql connection after a transient network
+        failure, so the next retry isn't handed back the same broken
+        connection. Only meaningful for an embedded replica — a local-only
+        Store has no network to recover from."""
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+        if self.replica:
+            self.conn = libsql.connect(
+                str(self.path), sync_url=TURSO_DATABASE_URL, auth_token=TURSO_AUTH_TOKEN
+            )
+        else:
+            self.conn = libsql.connect(str(self.path))
+
+    def _retrying(self, fn, *, in_transaction: bool):
+        """Runs fn() (wrapped in `with self.conn:` i.e. BEGIN/COMMIT, if
+        in_transaction), retrying with backoff + reconnect on a transient
+        Hrana/network error instead of letting one flaky request after hours
+        of otherwise-successful work crash the whole run. fn must re-read
+        self.conn itself (e.g. via a lambda) rather than closing over it,
+        since a retry may run against a freshly reconnected connection."""
+        backoff = DB_RETRY_BACKOFF
+        for attempt in range(1, DB_RETRY_ATTEMPTS + 1):
+            try:
+                if in_transaction:
+                    with self.conn:
+                        fn()
+                else:
+                    fn()
+                return
+            except Exception as e:
+                if not _is_transient_db_error(e) or attempt == DB_RETRY_ATTEMPTS:
+                    raise
+                print(
+                    f"  transient database error (attempt {attempt}/{DB_RETRY_ATTEMPTS}): {e} "
+                    f"— reconnecting and retrying in {backoff}s."
+                )
+                self._reconnect()
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 30)
 
     def _migrate(self):
         """Add columns introduced after a pre-existing data/pokemon.db was
@@ -464,8 +536,7 @@ class Store:
         values = self._changed_card_values(card_rows)
         if not values:
             return
-        with self.conn:
-            self._write_cards(values)
+        self._retrying(lambda: self._write_cards(values), in_transaction=True)
 
     def save_prices(self, price_rows: list[dict]):
         """Insert price rows; a row with the same (card, date, source,
@@ -473,8 +544,7 @@ class Store:
         values = self._price_values(price_rows)
         if not values:
             return
-        with self.conn:
-            self._write_prices(values)
+        self._retrying(lambda: self._write_prices(values), in_transaction=True)
 
     def save_flat_rows(self, flat_rows: list[dict]):
         """Convenience: card upsert + price rows from flatten_card() output."""
